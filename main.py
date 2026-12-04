@@ -1,184 +1,214 @@
+#!/usr/bin/env python3
 """Undervisited Radar: rank the Roblox games most likely to pass 100k visits
-in the next 30 days.
+in the 30 days after a snapshot.
 
-Model (fitted on the 12 public practice snapshots, kept deliberately simple
-so it generalises to unseen weeks from the same simulation):
+Method (all from first principles, stdlib only):
+  1. Clean one-day spikes out of each game's 14 daily counts: a day more
+     than 5x the median of the days before it is a spike; the spike day and
+     its decaying tail are replaced by that pre-spike baseline.
+  2. Fit a recent-weighted log-linear trend to the cleaned series to get a
+     daily growth rate. Brand-new games (4 or fewer nonzero days) have no
+     trustworthy slope, so they use a prior growth rate instead; other games
+     shrink toward that prior according to how much history they have.
+     Growth is capped, because exponential extrapolation explodes otherwise.
+  3. Adjust growth by staying power: a high favorite rate and long sessions
+     lift it, a low favorite rate and short sessions drag it down.
+  4. Project 30 days forward from the mean of the last 3 days and rank
+     eligible games (visits < 25,000) by projected total visits.
+  5. Classify the week from the platform drift: the median, over established
+     games (>= 25,000 visits), of second-half / first-half daily visits.
+     A collapsing drift means a no-breakout week -> output an empty list.
+     A surging drift means a viral week -> up to 10 picks. Otherwise a
+     quiet/normal week -> at most 3 picks, since listing extra games only
+     dilutes the score.
 
-1. Clean each game's 14 daily counts: a single day far above the median of
-   the days before it is a one-day spike, and the days after it are its
-   fading tail, so the spike day and everything after it are replaced by
-   the pre-spike baseline.  A genuine launch (zeros before the first real
-   day) is never treated as a spike.
-2. Fit a recency-weighted log-linear trend to the cleaned counts.  The
-   slope is the daily growth rate, capped, and shrunk towards a prior
-   growth rate when the game has only a few non-zero days (new launches
-   have noisy slopes).  Staying power (favorites share, session length)
-   scales the growth rate: a growing game people keep and play long is
-   more likely to keep growing.
-3. Project the next 30 days exponentially from the recent (cleaned) level
-   and divide by the visits still needed to reach 100k.  That ratio is
-   the breakout score; games are ranked by it.
-4. The week itself matters.  The total daily visits of the established
-   games (25k+ visits) drift up in viral weeks, are flat in normal/quiet
-   weeks and drift down in weeks where nothing breaks out, so:
-   - drift below 0.93 -> output an empty list (a no-breakout week);
-   - drift at/above 1.18 -> output up to 10 picks (a viral week);
-   - otherwise -> output up to 3 picks (a quiet/normal week: the nDCG
-     denominator grows with every extra pick, so short lists win).
-   Picks whose score is below 0.25 are dropped as well.
-
-Deterministic, standard library only.  Usage: python3 main.py [input] [output]
-- input defaults to the single *.in file under /input;
-- output defaults to /output/<same id>.out.
+Deterministic: no randomness anywhere. Fast: a few hundred games, pure
+arithmetic, far inside the 2-second cap.
 """
 
 import json
 import math
 import os
-import statistics
 import sys
 
-TARGET = 100000
 ELIGIBLE_MAX = 25000
-MAX_PICKS = 10
-
-# Week-type drift cutoffs (ratio of the established games' daily visits,
-# mean of the last 3 days over mean of the first 3 days).
-DRIFT_EMPTY = 0.93
-DRIFT_VIRAL = 1.18
-K_MID = 3
-MIN_SCORE = 0.25
-
-# Growth-model constants.
-SPIKE_MULT = 5.0      # a day > 5x the median of earlier days is a spike
-GROWTH_CAP = 0.12     # max daily log-growth rate used in the projection
-NEW_GROWTH = 0.05     # prior daily growth rate for very new games
-SHRINK_N = 6          # shrink the fitted slope below this many nonzero days
-SHRINK_K = 1.0        # shrinkage strength
-FAV_W = 0.3           # weight of the favorites share in the quality factor
-SESS_W = 0.3          # weight of the session length in the quality factor
-HORIZON = 30          # days to project forward
+TARGET = 100000
+HORIZON = 30
+PRIOR_GROWTH = 0.05
+GROWTH_CAP = 0.15
+SPIKE_FACTOR = 5.0
+TAIL_FACTOR = 2.0
+DRIFT_EMPTY = 0.89
+DRIFT_VIRAL = 1.15
 
 
-def clean_series(daily):
-    """Replace a one-day spike and its fading tail by the pre-spike level.
-
-    The first day that is far above the median of the non-zero days before
-    it (with at least three such days, so real launches are untouched)
-    starts the spike; every day from there on is set to that median.
-    """
-    days = list(daily)
-    for i, value in enumerate(days):
-        before = [v for v in days[:i] if v > 0]
-        if len(before) >= 3 and value > SPIKE_MULT * statistics.median(before):
-            base = statistics.median(before)
-            return [v if j < i else base for j, v in enumerate(days)]
-    return days
+def median(values):
+    ordered = sorted(values)
+    n = len(ordered)
+    if n == 0:
+        return 1.0
+    mid = n // 2
+    if n % 2:
+        return ordered[mid]
+    return 0.5 * (ordered[mid - 1] + ordered[mid])
 
 
-def log_slope(days):
-    """Recency-weighted log-linear slope of the (cleaned) daily counts."""
-    pts = [(i, math.log(v)) for i, v in enumerate(days) if v > 0]
-    if len(pts) >= 3:
-        weights = [1.0 + (1.0 if i >= len(days) - 7 else 0.0) for i, _ in pts]
-        total = sum(weights)
-        mx = sum(w * p[0] for w, p in zip(weights, pts)) / total
-        my = sum(w * p[1] for w, p in zip(weights, pts)) / total
-        den = sum(w * (p[0] - mx) ** 2 for w, p in zip(weights, pts))
-        if den <= 0:
-            return 0.0
-        return sum(w * (p[0] - mx) * (p[1] - my)
-                   for w, p in zip(weights, pts)) / den
-    if len(pts) == 2:
-        return (pts[1][1] - pts[0][1]) / max(1, pts[1][0] - pts[0][0])
-    return 0.0
+def clean_spikes(daily):
+    """Replace a one-day spike and its decaying tail with the pre-spike
+    baseline median. A genuine launch is untouched: its early days have no
+    baseline to exceed, and a steady climb never trips the 5x rule."""
+    series = list(daily)
+    n = len(series)
+    for i in range(n):
+        before = series[:i]
+        if len(before) < 3:
+            # Too little baseline to call anything a spike: a genuine
+            # launch's second day can be several times its first.
+            continue
+        base = median(before)
+        if base > 0 and series[i] > SPIKE_FACTOR * base:
+            j = i
+            while j < n and series[j] > TAIL_FACTOR * base:
+                series[j] = base
+                j += 1
+            break
+    return series
 
 
-def score_game(game):
-    """Projected 30-day visits divided by the visits still needed."""
-    raw = game["daily_visits"]
-    days = clean_series(raw)
-    level = sum(days[-3:]) / 3.0
-    if level <= 0:
+def log_trend(series):
+    """Recent-weighted least-squares slope of log daily visits."""
+    points = [(i, math.log(v)) for i, v in enumerate(series) if v > 0]
+    if len(points) < 3:
         return 0.0
-    slope = log_slope(days)
-    slope = max(0.0, min(GROWTH_CAP, slope))
-    n_nonzero = sum(1 for v in raw if v > 0)
-    if n_nonzero < 3:
-        slope = NEW_GROWTH
-    elif n_nonzero < SHRINK_N:
-        w = n_nonzero / (n_nonzero + SHRINK_K)
-        slope = w * slope + (1.0 - w) * NEW_GROWTH
-    # Staying power: favorites share and session length, each relative to
-    # a typical value, clipped so neither can dominate the score.
-    fav = game["favorites"] / max(1, game["visits"])
-    sess = game["avg_session_min"]
-    quality = ((min(fav, 0.15) / 0.06) ** FAV_W
-               * (min(sess, 30.0) / 15.0) ** SESS_W)
-    quality = max(0.5, min(2.0, quality))
-    growth = slope * (0.7 + 0.3 * quality)
-    if growth > 0.005:
-        projected = level * ((1.0 + growth) ** HORIZON - 1.0) / growth
+    weights = [1.0 + 0.25 * i for i, _ in points]
+    total_w = sum(weights)
+    mean_x = sum(w * x for w, (x, _) in zip(weights, points)) / total_w
+    mean_y = sum(w * y for w, (_, y) in zip(weights, points)) / total_w
+    num = sum(w * (x - mean_x) * (y - mean_y)
+              for w, (x, y) in zip(weights, points))
+    den = sum(w * (x - mean_x) ** 2 for w, (x, _) in zip(weights, points))
+    if den == 0:
+        return 0.0
+    return num / den
+
+
+def project_total(game):
+    """Projected visits 30 days after the snapshot for one game."""
+    series = clean_spikes(game["daily_visits"])
+    nonzero_days = sum(1 for v in series if v > 0)
+    if nonzero_days <= 4:
+        # A launch with only a few days of history: trust the prior, not a
+        # slope fitted to two or three noisy points.
+        growth = PRIOR_GROWTH
     else:
-        projected = level * HORIZON
-    return projected / max(1, TARGET - game["visits"])
+        slope = log_trend(series)
+        shrink = nonzero_days / (nonzero_days + 8.0)
+        if slope > 0:
+            growth = shrink * slope + (1.0 - shrink) * PRIOR_GROWTH
+        else:
+            growth = slope
+    growth = max(-0.05, min(GROWTH_CAP, growth))
+
+    visits = game["visits"]
+    fav_rate = game["favorites"] / visits if visits > 0 else 0.0
+    session = game["avg_session_min"]
+    multiplier = 1.0
+    if fav_rate > 0.08:
+        multiplier += 0.25
+    elif fav_rate < 0.02:
+        multiplier -= 0.25
+    if session >= 9:
+        multiplier += 0.15
+    elif session < 4:
+        multiplier -= 0.20
+    growth = max(-0.02, min(GROWTH_CAP, growth * multiplier))
+
+    recent = series[-3:] if len(series) >= 3 else series
+    base = sum(recent) / len(recent) if recent else 0.0
+    if base <= 0:
+        return float(visits)
+    if growth <= 0:
+        extra = base * HORIZON
+    else:
+        extra = base * (((1.0 + growth) ** HORIZON - 1.0) / growth)
+    return visits + extra
 
 
 def week_drift(games):
-    """Platform drift from the established games' daily totals."""
-    big = [g for g in games if g["visits"] >= ELIGIBLE_MAX]
-    if not big:
-        return 1.0
-    totals = [sum(g["daily_visits"][i] for g in big)
-              for i in range(len(big[0]["daily_visits"]))]
-    early = sum(totals[:3])
-    late = sum(totals[-3:])
-    return late / max(1, early)
+    """Median second-half / first-half daily-visits ratio over the
+    established games. Viral weeks lift the whole platform; dead weeks
+    drag even the big games down."""
+    ratios = []
+    for game in games:
+        if game["visits"] < ELIGIBLE_MAX:
+            continue
+        daily = game["daily_visits"]
+        half = len(daily) // 2
+        first = sum(daily[:half])
+        second = sum(daily[half:])
+        if first > 0:
+            ratios.append(second / first)
+    return median(ratios)
 
 
 def rank(snapshot):
-    games = snapshot.get("games") or []
-    if not games:
-        return []
+    games = snapshot.get("games", [])
     drift = week_drift(games)
     if drift < DRIFT_EMPTY:
         return []
-    limit = MAX_PICKS if drift >= DRIFT_VIRAL else K_MID
-    scored = sorted(
-        ((score_game(g), g["id"]) for g in games
-         if g["visits"] < ELIGIBLE_MAX),
-        key=lambda t: (-t[0], t[1]),
-    )
-    return [gid for s, gid in scored[:limit] if s >= MIN_SCORE]
+    scored = []
+    for game in games:
+        if game["visits"] >= ELIGIBLE_MAX:
+            continue
+        scored.append((project_total(game), game["id"]))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    if drift >= DRIFT_VIRAL:
+        limit = 10
+    else:
+        limit = 3
+    return [game_id for _, game_id in scored[:limit]]
 
 
 def find_input(argv):
-    if len(argv) > 1:
-        return argv[1]
-    names = sorted(f for f in os.listdir("/input") if f.endswith(".in"))
-    if len(names) != 1:
-        raise SystemExit("expected exactly one .in file under /input")
-    return os.path.join("/input", names[0])
+    for arg in argv[1:]:
+        if arg.endswith(".in"):
+            return arg
+    candidates = []
+    input_dir = "/input"
+    if os.path.isdir(input_dir):
+        candidates = sorted(f for f in os.listdir(input_dir)
+                            if f.endswith(".in"))
+    if len(candidates) == 1:
+        return os.path.join(input_dir, candidates[0])
+    if candidates:
+        return os.path.join(input_dir, candidates[0])
+    return None
 
 
-def find_output(argv, in_path):
-    if len(argv) > 2:
-        return argv[2]
-    stem = os.path.splitext(os.path.basename(in_path))[0]
-    return os.path.join("/output", stem + ".out")
+def find_output(argv, input_path):
+    for arg in argv[1:]:
+        if arg.endswith(".out"):
+            return arg
+    name = os.path.basename(input_path or "answer.in")
+    if name.endswith(".in"):
+        name = name[:-3]
+    return os.path.join("/output", name + ".out")
 
 
 def main(argv):
-    in_path = find_input(argv)
-    out_path = find_output(argv, in_path)
-    with open(in_path, "r", encoding="utf-8") as fh:
-        snapshot = json.load(fh)
-    answer = {"ranked": rank(snapshot)}
-    out_dir = os.path.dirname(out_path)
-    if out_dir:
-        os.makedirs(out_dir, exist_ok=True)
-    with open(out_path, "w", encoding="utf-8") as fh:
-        fh.write(json.dumps(answer) + "\n")
+    input_path = find_input(argv)
+    if input_path is None:
+        return 1
+    with open(input_path, "r", encoding="utf-8") as handle:
+        snapshot = json.load(handle)
+    ranked = rank(snapshot)
+    output_path = find_output(argv, input_path)
+    parent = os.path.dirname(output_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    payload = json.dumps({"ranked": ranked}, ensure_ascii=False)
+    with open(output_path, "w", encoding="utf-8") as handle:
+        handle.write(payload + "\n")
     return 0
 
 
